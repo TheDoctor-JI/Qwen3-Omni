@@ -2195,3 +2195,7 @@ If you find our paper and code useful in your research, please consider giving a
 ```
 
 <br>
+
+## Persistent launcher service
+
+Start Instruct on the intelligence host with `./start_standalone_server.sh --checkpoint instruct`. Successive dialogue sessions share this process. Use `./stop_standalone_server.sh` to release the GPU after stopping the session. See the [umbrella service guide](../qwen_service/README.md) when using this repository as a submodule.
