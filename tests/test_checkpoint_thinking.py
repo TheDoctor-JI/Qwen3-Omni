@@ -35,10 +35,22 @@ def test_checkpoint_thinking_options(monkeypatch, checkpoint, thinking, prime, p
             prompt = env.from_string(template).render(messages=messages, **kwargs)
             rendered.append(prompt)
             return prompt
+    seen_prompts = []
+
+    class CaptureModel(Model):
+        async def generate(self, inputs, sampling_params, request_id):
+            seen_prompts.append(inputs['prompt'])
+            async for item in super().generate(inputs, sampling_params, request_id):
+                yield item
+
     socket = Socket()
-    asyncio.run(ns['_stream_generate'](socket, 'sid', Model(), Processor(), {
+    asyncio.run(ns['_stream_generate'](socket, 'sid', CaptureModel(), Processor(), {
         'request_id': 'test', 'params': {'thinking_mode': thinking,
                                        'prime_thinking': prime, 'thinking_prefix': prefix}}))
     assert rendered
+    expected_prefix = (prefix if thinking else '') + ('<think>\n' if (thinking and prime) else '')
+    assert seen_prompts == [rendered[0] + expected_prefix]
     assert [name for name, _ in socket.events] == ['generation_start', 'token', 'generation_complete']
-    assert socket.events[-1][1]['full_text'].endswith('Hello')
+    token_deltas = ''.join(data['delta'] for name, data in socket.events if name == 'token')
+    assert token_deltas == expected_prefix + 'Hello'
+    assert socket.events[-1][1]['full_text'] == expected_prefix + 'Hello'

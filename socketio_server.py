@@ -635,7 +635,7 @@ def _prepare_inputs(processor, payload, session_cache: Optional[MmItemCache] = N
         )
 
         thinking_prefix = p.get('thinking_prefix', '') or ''
-        if thinking_prefix:
+        if thinking_mode and thinking_prefix:
             prompt_text += thinking_prefix
             _logger.debug(
                 f"[{request_id}] Appended thinking_prefix "
@@ -953,11 +953,14 @@ async def _stream_generate(sio, sid, model, processor, payload,
         await sio.emit("generation_start", {"request_id": request_id}, to=sid)
 
         t_start = time.perf_counter()
+        thinking_prefix = p.get('thinking_prefix', '') or ''
+        effective_prefix = (
+            (thinking_prefix if thinking_mode else '')
+            + (open_tag + "\n" if (thinking_mode and prime_thinking) else "")
+        )
         if thinking_budget is not None and thinking_mode and not _MODEL_IS_INSTRUCT:
             if not hasattr(sio, '_qwen_engine_requests'):
                 sio._qwen_engine_requests = {}
-            thinking_prefix = p.get('thinking_prefix', '') or ''
-            effective_prefix = thinking_prefix + (open_tag + "\n" if prime_thinking else "")
             generation = _generate_with_thinking_budget(
                 model,
                 inputs,
@@ -979,9 +982,7 @@ async def _stream_generate(sio, sid, model, processor, payload,
             last_token_ids = getattr(output.outputs[0], 'token_ids', ())
             if last_token_ids:
                 n_tokens = len(last_token_ids)
-            full_text = response_prefix + model_text
-            if thinking_mode and prime_thinking:
-                full_text = open_tag + "\n" + full_text
+            full_text = effective_prefix + response_prefix + model_text
             
             delta = full_text[len(prev_text):]
             if delta:

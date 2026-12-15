@@ -41,8 +41,9 @@ class ScriptedEngine:
 
 def _run_stream(ns, model, params, request_id='req-1', instruct=False, max_tokens=20):
     ns['_MODEL_IS_INSTRUCT'] = instruct
+    prefix = (params.get('thinking_prefix', '') or '') if params.get('thinking_mode', True) else ''
     ns['_prepare_inputs'] = lambda *args: (
-        {'prompt': '<|im_start|>assistant\n'},
+        {'prompt': '<|im_start|>assistant\n' + prefix},
         {'max_tokens': max_tokens},
         [],
         [],
@@ -248,3 +249,57 @@ def test_stop_during_continuation_aborts_continuation_engine_id():
         await h['disconnect']('sid')
 
     asyncio.run(run())
+
+
+def test_thinking_prefix_echoes_and_interacts_cleanly_with_thinking_budget():
+    ns = load_server_functions()
+    prefix = "<think>\nOk, let's think about the action(s) to take next. I need to keep my reasoning concise.\n"
+    # Case 1: Attempt 0 completes a sentence then hits budget mid-second-sentence.
+    model = ScriptedEngine([
+        [
+            ('Check user state.', [1, 2], False, None),
+            ('Check user state. Then maybe call', [1, 2, 3, 4], False, None),
+        ],
+        [
+            ('Hello!', [10, 11], True, 'stop'),
+        ],
+    ])
+    socket = _run_stream(
+        ns,
+        model,
+        {
+            'thinking_mode': True,
+            'thinking_budget': 4,
+            'thinking_prefix': prefix,
+            'force_response_statement': 'Ok, time to decide the final actions.',
+        },
+        max_tokens=20,
+    )
+    expected = prefix + 'Check user state.\nOk, time to decide the final actions.\n</think>\nHello!'
+    assert model.calls[1][0]['prompt'] == (
+        '<|im_start|>assistant\n' + prefix + 'Check user state.\nOk, time to decide the final actions.\n</think>\n'
+    )
+    token_deltas = ''.join(data['delta'] for name, data in socket.events if name == 'token')
+    assert token_deltas == expected
+    assert socket.events[-1][1]['full_text'] == expected
+
+    # Case 2: Attempt 0 hits budget before finishing any generated sentence -> keeps prefix intact.
+    model_short = ScriptedEngine([
+        [('still mid sentence without punctuation', [1, 2, 3], False, None)],
+        [('Done.', [10], True, 'stop')],
+    ])
+    socket_short = _run_stream(
+        ns,
+        model_short,
+        {
+            'thinking_mode': True,
+            'thinking_budget': 3,
+            'thinking_prefix': prefix,
+            'force_response_statement': 'Ok, time to decide the final actions.',
+        },
+        max_tokens=20,
+    )
+    expected_short = prefix + '\nOk, time to decide the final actions.\n</think>\nDone.'
+    token_deltas_short = ''.join(data['delta'] for name, data in socket_short.events if name == 'token')
+    assert token_deltas_short == expected_short
+    assert socket_short.events[-1][1]['full_text'] == expected_short
