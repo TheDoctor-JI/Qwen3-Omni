@@ -60,13 +60,13 @@ def _run_stream(ns, model, params, request_id='req-1', instruct=False, max_token
     return socket
 
 
-def test_thinking_budget_aborts_attempt_injects_close_and_continues_seamlessly():
+def test_thinking_budget_aborts_sanitizes_to_sentence_and_injects_statement():
     ns = load_server_functions()
     model = ScriptedEngine([
         [
-            ('<think>\nStep 1', [1, 2, 3], False, None),
-            ('<think>\nStep 1, step 2', [1, 2, 3, 4, 5], False, None),
-            ('<think>\nStep 1, step 2, should not run', [1, 2, 3, 4, 5, 6], True, 'stop'),
+            ('<think>\nStep 1. Checking', [1, 2, 3], False, None),
+            ('<think>\nStep 1. Checking knowledge ba', [1, 2, 3, 4, 5], False, None),
+            ('<think>\nStep 1. Checking knowledge base should not run', [1, 2, 3, 4, 5, 6], True, 'stop'),
         ],
         [
             ('Hello ', [10], False, None),
@@ -76,28 +76,74 @@ def test_thinking_budget_aborts_attempt_injects_close_and_continues_seamlessly()
     socket = _run_stream(
         ns,
         model,
-        {'thinking_mode': True, 'thinking_budget': 5},
+        {
+            'thinking_mode': True,
+            'thinking_budget': 5,
+            'force_response_statement': 'Ok, time to decide the final actions.',
+        },
         max_tokens=20,
     )
     assert model.aborted == ['req-1']
     assert len(model.calls) == 2
     assert model.calls[0][2] == 'req-1'
     assert model.calls[1][2] == 'req-1:thinking-continuation'
-    assert model.calls[1][0]['prompt'] == '<|im_start|>assistant\n<think>\nStep 1, step 2</think>\n'
+    expected_prefix = '<think>\nStep 1.\nOk, time to decide the final actions.\n</think>\n'
+    assert model.calls[1][0]['prompt'] == '<|im_start|>assistant\n' + expected_prefix
     assert model.calls[1][1]['max_tokens'] == 15
 
     token_deltas = ''.join(data['delta'] for name, data in socket.events if name == 'token')
-    assert token_deltas == '<think>\nStep 1, step 2</think>\nHello there!'
+    assert token_deltas == expected_prefix + 'Hello there!'
     assert socket.events[-1][0] == 'generation_complete'
-    assert socket.events[-1][1]['full_text'] == '<think>\nStep 1, step 2</think>\nHello there!'
+    assert socket.events[-1][1]['full_text'] == expected_prefix + 'Hello there!'
     assert socket.events[-1][1]['num_tokens'] == 7
     assert getattr(socket, '_qwen_engine_requests', {}) == {}
+
+
+def test_thinking_sanitization_supports_chinese_punctuation_and_no_sentence_fallback():
+    ns = load_server_functions()
+    # Chinese sentence boundary (。！？)
+    model_zh = ScriptedEngine([
+        [('<think>\n先看看病史。接下來準備', [1, 2, 3, 4], False, None)],
+        [('你好！', [10], True, 'stop')],
+    ])
+    socket_zh = _run_stream(
+        ns,
+        model_zh,
+        {
+            'thinking_mode': True,
+            'thinking_budget': 4,
+            'force_response_statement': 'Ok, time to decide the final actions.',
+        },
+        max_tokens=20,
+    )
+    assert socket_zh.events[-1][1]['full_text'] == (
+        '<think>\n先看看病史。\nOk, time to decide the final actions.\n</think>\n你好！'
+    )
+
+    # No sentence ending at all before cap -> keeps <think> tag intact
+    model_empty = ScriptedEngine([
+        [('<think>\nstill thinking without punctuation', [1, 2, 3], False, None)],
+        [('Done.', [10], True, 'stop')],
+    ])
+    socket_empty = _run_stream(
+        ns,
+        model_empty,
+        {
+            'thinking_mode': True,
+            'thinking_budget': 3,
+            'force_response_statement': 'Ok, time to decide the final actions.',
+        },
+        max_tokens=20,
+    )
+    assert socket_empty.events[-1][1]['full_text'] == (
+        '<think>\nOk, time to decide the final actions.\n</think>\nDone.'
+    )
 
 
 def test_partial_close_tag_at_budget_boundary_is_completed_without_duplication():
     ns = load_server_functions()
     model = ScriptedEngine([
-        [('<think>\nAlmost done</thi', [1, 2, 3, 4], False, None)],
+        [('<think>\nAlmost done.</thi', [1, 2, 3, 4], False, None)],
         [('Answer.', [10], True, 'stop')],
     ])
     socket = _run_stream(
@@ -107,8 +153,8 @@ def test_partial_close_tag_at_budget_boundary_is_completed_without_duplication()
         max_tokens=20,
     )
     assert model.aborted == ['req-1']
-    assert model.calls[1][0]['prompt'].endswith('<think>\nAlmost done</think>\n')
-    assert socket.events[-1][1]['full_text'] == '<think>\nAlmost done</think>\nAnswer.'
+    assert model.calls[1][0]['prompt'].endswith('<think>\nAlmost done.</think>\n')
+    assert socket.events[-1][1]['full_text'] == '<think>\nAlmost done.</think>\nAnswer.'
 
 
 def test_thinking_closed_under_budget_runs_single_attempt():

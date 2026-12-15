@@ -601,6 +601,7 @@ def _prepare_inputs(processor, payload, session_cache: Optional[MmItemCache] = N
 
     response_prefix = _response_prefix(p)
     _thinking_budget(p, max_tokens)
+    _force_response_statement(p)
 
     messages, temp_files = _build_messages(payload)
     try:
@@ -704,9 +705,33 @@ def _thinking_pending(text, open_tag, close_tag):
     return close_tag not in text[start + len(open_tag):]
 
 
-def _close_tag_suffix(text, closing):
-    """Append the remaining characters of closing tag, avoiding duplication of any partial suffix."""
+def _force_response_statement(params):
+    """Validate optional statement injected before </think> when thinking_budget closes."""
+    statement = params.get('force_response_statement', '')
+    if statement is None:
+        return ''
+    if not isinstance(statement, str):
+        raise ValueError('force_response_statement must be a string')
+    return statement.strip()
+
+
+def _completed_thinking_text(text, open_tag):
+    """Keep text through open_tag plus the last complete sentence ending in .!?。！？."""
+    start = text.find(open_tag)
+    if start < 0:
+        return text
+    body_start = start + len(open_tag)
+    body = text[body_start:]
+    last = max((body.rfind(symbol) for symbol in '.!?。！？'), default=-1)
+    return text[:body_start + last + 1] if last >= 0 else text[:body_start]
+
+
+def _close_tag_suffix(text, closing, force_response_statement=''):
+    """Append closing tag (and optional transition statement), avoiding partial tag duplication."""
     partial = max((size for size in range(1, len(closing)) if text.endswith(closing[:size])), default=0)
+    if force_response_statement:
+        text = text[:-partial] if partial else text
+        return text + '\n' + force_response_statement + '\n' + closing
     return text + closing[partial:]
 
 
@@ -721,12 +746,14 @@ async def _generate_with_thinking_budget(
     thinking_budget,
     engine_requests,
     key,
+    force_response_statement='',
 ):
     """At most two engine attempts, exposed as one cumulative response stream.
 
     If attempt 0 hits thinking_budget tokens (or normal EOS) while still inside
-    an unclosed thinking block, abort attempt 0, inject the closing tag, and
-    continue with attempt 1 using the remaining max_tokens budget.
+    an unclosed thinking block, abort attempt 0, sanitize to the last completed
+    sentence (.!?。！？), inject the optional force_response_statement and
+    closing tag, and continue with attempt 1 using the remaining max_tokens.
     """
     import copy
     from types import SimpleNamespace
@@ -771,6 +798,15 @@ async def _generate_with_thinking_budget(
                 and pending
                 and len(item_token_ids) >= thinking_budget
             )
+            if budget_hit:
+                raw_len = len(generated)
+                generated = _completed_thinking_text(
+                    effective_prefix + generated, open_tag
+                )[len(effective_prefix):]
+                _logger.info(
+                    '[%s] Sanitized capped thinking text: retained=%d discarded=%d chars',
+                    request_id, len(generated), raw_len - len(generated),
+                )
             if budget_hit or (attempt == 0 and terminal and pending):
                 if budget_hit and not terminal:
                     await model.abort(engine_id)
@@ -786,8 +822,25 @@ async def _generate_with_thinking_budget(
                     close_tag,
                 )
 
+            # Hold back the unfinished trailing sentence (and any partial close tag)
+            # while attempt 0 is still open so budget sanitization never retracts
+            # text already streamed to the client.
+            visible_text = generated
+            if attempt == 0 and pending and not terminal and not budget_hit:
+                visible_text = _completed_thinking_text(
+                    effective_prefix + generated, open_tag
+                )[len(effective_prefix):]
+            if force_response_statement and pending and not thinking_closed:
+                partial = max(
+                    (size for size in range(1, len(close_tag))
+                     if visible_text.endswith(close_tag[:size])),
+                    default=0,
+                )
+                if partial:
+                    visible_text = visible_text[:-partial]
+
             yield SimpleNamespace(
-                outputs=[SimpleNamespace(text=generated, token_ids=token_ids)],
+                outputs=[SimpleNamespace(text=visible_text, token_ids=token_ids)],
                 finished=terminal and not recover,
             )
             if budget_hit:
@@ -799,10 +852,12 @@ async def _generate_with_thinking_budget(
         if not recover:
             return
 
-        closed_full = _close_tag_suffix(effective_prefix + generated, close_tag) + '\n'
+        closed_full = _close_tag_suffix(
+            effective_prefix + generated, close_tag, force_response_statement
+        ) + '\n'
         base_text = closed_full[len(effective_prefix):]
         prior_ids = token_ids
-        # Publish the injected closing tag immediately so client ThinkFilter exits thinking.
+        # Publish the injected transition & closing tag immediately so client ThinkFilter exits thinking.
         yield SimpleNamespace(
             outputs=[SimpleNamespace(text=base_text, token_ids=prior_ids)],
             finished=False,
@@ -885,6 +940,7 @@ async def _stream_generate(sio, sid, model, processor, payload,
                 else getattr(sampling_params, 'max_tokens', None)
             )
         thinking_budget = _thinking_budget(p, total_budget)
+        force_response_statement = _force_response_statement(p)
 
         # Notify client which items are confirmed in the encoding cache.
         # Emitted before generation_start so the client has acks before tokens.
@@ -913,6 +969,7 @@ async def _stream_generate(sio, sid, model, processor, payload,
                 thinking_budget,
                 sio._qwen_engine_requests,
                 engine_key,
+                force_response_statement=force_response_statement,
             )
         else:
             generation = model.generate(inputs, sampling_params, request_id)

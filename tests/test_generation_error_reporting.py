@@ -18,7 +18,8 @@ def load_server_functions():
     tree = ast.parse(SERVER.read_text())
     names = {
         'MmItemCache', '_process_mm_info_cached', '_response_prefix',
-        '_thinking_budget', '_thinking_pending', '_close_tag_suffix',
+        '_thinking_budget', '_force_response_statement', '_thinking_pending',
+        '_completed_thinking_text', '_close_tag_suffix',
         '_generate_with_thinking_budget', '_stream_generate',
     }
     nodes = [node for node in tree.body
