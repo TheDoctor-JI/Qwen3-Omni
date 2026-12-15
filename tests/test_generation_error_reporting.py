@@ -16,12 +16,17 @@ SERVER = Path(__file__).resolve().parents[1] / 'socketio_server.py'
 
 def load_server_functions():
     tree = ast.parse(SERVER.read_text())
-    names = {'MmItemCache', '_process_mm_info_cached', '_response_prefix', '_stream_generate'}
+    names = {
+        'MmItemCache', '_process_mm_info_cached', '_response_prefix',
+        '_thinking_budget', '_thinking_pending', '_close_tag_suffix',
+        '_generate_with_thinking_budget', '_stream_generate',
+    }
     nodes = [node for node in tree.body
              if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
              and node.name in names]
     namespace = dict(globals(), _logger=logging.getLogger('server-test'),
-                     SERVER_CONFIG={}, _MM_MODALITIES={'audio', 'image', 'video'})
+                     SERVER_CONFIG={}, _MM_MODALITIES={'audio', 'image', 'video'},
+                     _MODEL_IS_INSTRUCT=False)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SERVER), 'exec'), namespace)
     return namespace
 

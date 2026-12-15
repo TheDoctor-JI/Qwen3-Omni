@@ -600,6 +600,7 @@ def _prepare_inputs(processor, payload, session_cache: Optional[MmItemCache] = N
     )
 
     response_prefix = _response_prefix(p)
+    _thinking_budget(p, max_tokens)
 
     messages, temp_files = _build_messages(payload)
     try:
@@ -683,6 +684,138 @@ def _prepare_inputs(processor, payload, session_cache: Optional[MmItemCache] = N
 
 
 
+def _thinking_budget(params, total_budget=None):
+    """Validate optional server-side thinking token cap (positive int < max_tokens, or None)."""
+    limit = params.get('thinking_budget')
+    if limit is None:
+        return None
+    if type(limit) is not int or limit <= 0:
+        raise ValueError('thinking_budget must be a positive integer or None')
+    if total_budget is not None and limit >= total_budget:
+        raise ValueError('thinking_budget must be smaller than max_tokens')
+    return limit
+
+
+def _thinking_pending(text, open_tag, close_tag):
+    """Return True when text contains an open thinking tag that has not yet closed."""
+    start = text.find(open_tag)
+    if start < 0:
+        return False
+    return close_tag not in text[start + len(open_tag):]
+
+
+def _close_tag_suffix(text, closing):
+    """Append the remaining characters of closing tag, avoiding duplication of any partial suffix."""
+    partial = max((size for size in range(1, len(closing)) if text.endswith(closing[:size])), default=0)
+    return text + closing[partial:]
+
+
+async def _generate_with_thinking_budget(
+    model,
+    inputs,
+    sampling_params,
+    request_id,
+    open_tag,
+    close_tag,
+    effective_prefix,
+    thinking_budget,
+    engine_requests,
+    key,
+):
+    """At most two engine attempts, exposed as one cumulative response stream.
+
+    If attempt 0 hits thinking_budget tokens (or normal EOS) while still inside
+    an unclosed thinking block, abort attempt 0, inject the closing tag, and
+    continue with attempt 1 using the remaining max_tokens budget.
+    """
+    import copy
+    from types import SimpleNamespace
+
+    total_budget = (
+        sampling_params['max_tokens']
+        if isinstance(sampling_params, dict)
+        else sampling_params.max_tokens
+    )
+    base_text, prior_ids = '', ()
+    attempt_inputs, attempt_params = inputs, sampling_params
+    thinking_closed = False
+
+    for attempt in range(2):
+        engine_id = request_id if attempt == 0 else f'{request_id}:thinking-continuation'
+        engine_requests[key] = engine_id
+        saw_output = False
+        terminal = False
+        recover = False
+        generated = base_text
+        token_ids = prior_ids
+
+        async for output in model.generate(attempt_inputs, attempt_params, engine_id):
+            saw_output = True
+            item = output.outputs[0]
+            generated = base_text + item.text
+            item_token_ids = tuple(getattr(item, 'token_ids', ()) or ())
+            token_ids = prior_ids + item_token_ids
+            terminal = bool(output.finished)
+            reason = getattr(item, 'stop_reason', None)
+            normal_eos = (
+                getattr(item, 'finish_reason', None) == 'stop'
+                and (reason is None or reason == '<|im_end|>')
+            )
+            pending = _thinking_pending(effective_prefix + generated, open_tag, close_tag)
+            if not pending and open_tag in (effective_prefix + generated):
+                thinking_closed = True
+
+            budget_hit = (
+                attempt == 0
+                and not thinking_closed
+                and pending
+                and len(item_token_ids) >= thinking_budget
+            )
+            if budget_hit or (attempt == 0 and terminal and pending):
+                if budget_hit and not terminal:
+                    await model.abort(engine_id)
+                if (not budget_hit and not normal_eos) or len(token_ids) >= total_budget:
+                    raise RuntimeError('Thinking block ended unclosed without remaining token budget')
+                recover = True
+                _logger.info(
+                    '[%s] Closing thinking block for %s: tokens=%d cap=%d; injecting %r',
+                    request_id,
+                    'thinking_budget' if budget_hit else 'normal EOS',
+                    len(item_token_ids),
+                    thinking_budget,
+                    close_tag,
+                )
+
+            yield SimpleNamespace(
+                outputs=[SimpleNamespace(text=generated, token_ids=token_ids)],
+                finished=terminal and not recover,
+            )
+            if budget_hit:
+                terminal = True  # Attempt 0 deliberately aborted on thinking_budget.
+                break
+
+        if not saw_output or not terminal:
+            raise RuntimeError('Thinking-budget engine attempt ended without a terminal output')
+        if not recover:
+            return
+
+        closed_full = _close_tag_suffix(effective_prefix + generated, close_tag) + '\n'
+        base_text = closed_full[len(effective_prefix):]
+        prior_ids = token_ids
+        # Publish the injected closing tag immediately so client ThinkFilter exits thinking.
+        yield SimpleNamespace(
+            outputs=[SimpleNamespace(text=base_text, token_ids=prior_ids)],
+            finished=False,
+        )
+        attempt_inputs = dict(inputs, prompt=inputs['prompt'] + base_text)
+        attempt_params = copy.copy(sampling_params)
+        remaining = total_budget - len(prior_ids)
+        if isinstance(attempt_params, dict):
+            attempt_params['max_tokens'] = remaining
+        else:
+            attempt_params.max_tokens = remaining
+
+
 # ---------------------------------------------------------------------------
 # Core streaming generation coroutine
 # ---------------------------------------------------------------------------
@@ -709,6 +842,7 @@ async def _stream_generate(sio, sid, model, processor, payload,
     _think_ended   = False
 
     temp_files = []
+    engine_key = (sid, request_id)
     try:
         response_prefix = _response_prefix(p)
         previous_model_text = ""
@@ -743,6 +877,15 @@ async def _stream_generate(sio, sid, model, processor, payload,
                 preparation_done(preparation)
             raise
 
+        total_budget = None
+        if sampling_params is not None:
+            total_budget = (
+                sampling_params.get('max_tokens')
+                if isinstance(sampling_params, dict)
+                else getattr(sampling_params, 'max_tokens', None)
+            )
+        thinking_budget = _thinking_budget(p, total_budget)
+
         # Notify client which items are confirmed in the encoding cache.
         # Emitted before generation_start so the client has acks before tokens.
         if confirmed_items:
@@ -754,7 +897,26 @@ async def _stream_generate(sio, sid, model, processor, payload,
         await sio.emit("generation_start", {"request_id": request_id}, to=sid)
 
         t_start = time.perf_counter()
-        async for output in model.generate(inputs, sampling_params, request_id):
+        if thinking_budget is not None and thinking_mode and not _MODEL_IS_INSTRUCT:
+            if not hasattr(sio, '_qwen_engine_requests'):
+                sio._qwen_engine_requests = {}
+            thinking_prefix = p.get('thinking_prefix', '') or ''
+            effective_prefix = thinking_prefix + (open_tag + "\n" if prime_thinking else "")
+            generation = _generate_with_thinking_budget(
+                model,
+                inputs,
+                sampling_params,
+                request_id,
+                open_tag,
+                close_tag,
+                effective_prefix,
+                thinking_budget,
+                sio._qwen_engine_requests,
+                engine_key,
+            )
+        else:
+            generation = model.generate(inputs, sampling_params, request_id)
+        async for output in generation:
             saw_output = True
             model_text = output.outputs[0].text
             last_token_ids = getattr(output.outputs[0], 'token_ids', ())
@@ -843,6 +1005,7 @@ async def _stream_generate(sio, sid, model, processor, payload,
           "generated_tokens":    n_tokens,
           "time_to_first_token": round(ttft, 3) if ttft is not None else None,
         }, to=sid)
+        getattr(sio, '_qwen_engine_requests', {}).pop(engine_key, None)
 
     except asyncio.CancelledError:
         _logger.info(f"[{request_id}] Generation cancelled (stopped by client)")
@@ -862,6 +1025,7 @@ async def _stream_generate(sio, sid, model, processor, payload,
         }, to=sid)
 
     except Exception as exc:
+        getattr(sio, '_qwen_engine_requests', {}).pop(engine_key, None)
         _logger.error(f"[{request_id}] Generation error: {exc}", exc_info=True)
         await sio.emit("generation_error", {
             "request_id": request_id,
@@ -928,6 +1092,7 @@ def create_socketio_app(model, processor, metadata=None):
     app = web.Application()
     sio.attach(app)
     sio._qwen_preprocessing = set()
+    sio._qwen_engine_requests = {}
     metadata = dict(metadata or {})
     lifecycle = {'draining': False, 'cleanup_error': None}
 
@@ -960,12 +1125,13 @@ def create_socketio_app(model, processor, metadata=None):
             except Exception:
                 _logger.exception(f"Generation task failed during {reason}: {req_id}")
         _cancelling.add(sid)
+        engine_id = sio._qwen_engine_requests.pop((sid, req_id), req_id)
         try:
-            await asyncio.wait_for(model.abort(req_id), timeout=5)
+            await asyncio.wait_for(model.abort(engine_id), timeout=5)
         except Exception as exc:
             # Keep the entry so subsequent requests cannot bypass a failed abort.
-            _logger.warning(f"model.abort({req_id}) failed ({reason}): {exc}")
-            lifecycle['cleanup_error'] = f'Cancellation failed for {req_id}: {exc}'
+            _logger.warning(f"model.abort({engine_id}) failed ({reason}): {exc}")
+            lifecycle['cleanup_error'] = f'Cancellation failed for {engine_id}: {exc}'
             return {'ok': False, 'request_id': req_id, 'error': str(exc)}
         finally:
             _cancelling.discard(sid)
